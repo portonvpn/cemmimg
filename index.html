@@ -1222,7 +1222,7 @@
             try {
                 const res = await fetch('/api/tiles');
                 if (!res.ok) return;
-                const data = await res.json();
+                const data = await readJsonSafe(res);
                 if (Array.isArray(data.tiles)) {
                     tilesState = data.tiles;
                     renderTiles();
@@ -1280,11 +1280,15 @@
             if (errorEl) errorEl.textContent = '';
             if (input) input.value = '';
 
+            let storageReady = true;
             try {
                 const statusRes = await fetch('/api/auth/status');
                 const statusData = await readJsonSafe(statusRes);
                 if (statusRes.ok && typeof statusData.configured === 'boolean') {
                     pinConfigured = statusData.configured;
+                    if (typeof statusData.persistentStorage === 'boolean') {
+                        storageReady = statusData.persistentStorage;
+                    }
                 } else {
                     pinConfigured = true;
                 }
@@ -1300,6 +1304,10 @@
                 if (titleEl) titleEl.textContent = 'SET EDITOR PIN';
                 if (subEl) subEl.textContent = 'First-time setup: choose a PIN (e.g. 0000).';
                 if (submitBtn) submitBtn.textContent = 'Set & Unlock';
+            }
+
+            if (!storageReady && errorEl) {
+                errorEl.textContent = 'Connect Upstash Redis in Vercel -> Storage so edits save for everyone.';
             }
 
             if (overlay) {

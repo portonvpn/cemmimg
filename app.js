@@ -7,13 +7,11 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = process.env.VERCEL
-  ? path.join('/tmp', 'zoro-data')
-  : path.join(__dirname, 'data');
+const DATA_DIR = path.join(__dirname, 'data');
 const TILES_FILE = path.join(DATA_DIR, 'tiles.json');
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const MEMORY_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
 
 export const DEFAULT_TILES = [
@@ -299,13 +297,63 @@ export const DEFAULT_TILES = [
   }
 ];
 
+function getRedisConfig() {
+  const url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '').trim();
+  if (url && token) {
+    return { url, token };
+  }
+  return null;
+}
+
+function hasPersistentStorage() {
+  return Boolean(getRedisConfig() || !process.env.VERCEL);
+}
+
+async function redisCommand(commandArgs) {
+  const cfg = getRedisConfig();
+  if (!cfg) throw new Error('Redis is not configured');
+  const res = await fetch(cfg.url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(commandArgs)
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw new Error(data.error || `Redis error (${res.status})`);
+  }
+  return data.result;
+}
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 }
 
-function readTiles() {
+async function readTiles() {
+  const redis = getRedisConfig();
+  if (redis) {
+    try {
+      const raw = await redisCommand(['GET', 'zoro:tiles']);
+      if (!raw) {
+        await redisCommand(['SETNX', 'zoro:tiles', JSON.stringify(DEFAULT_TILES)]);
+        return DEFAULT_TILES;
+      }
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : DEFAULT_TILES;
+    } catch {
+      return DEFAULT_TILES;
+    }
+  }
+
+  if (process.env.VERCEL) {
+    return DEFAULT_TILES;
+  }
+
   try {
     ensureDataDir();
     if (!fs.existsSync(TILES_FILE)) {
@@ -320,14 +368,37 @@ function readTiles() {
   }
 }
 
-function writeTiles(tiles) {
+async function writeTiles(tiles) {
+  const redis = getRedisConfig();
+  if (redis) {
+    await redisCommand(['SET', 'zoro:tiles', JSON.stringify(tiles)]);
+    return;
+  }
+  if (process.env.VERCEL) {
+    throw new Error('Persistent storage not configured on Vercel.');
+  }
   ensureDataDir();
   const tmpFile = `${TILES_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(tiles, null, 2), 'utf-8');
   fs.renameSync(tmpFile, TILES_FILE);
 }
 
-function readClaimedAuth() {
+async function readClaimedAuth() {
+  const redis = getRedisConfig();
+  if (redis) {
+    try {
+      const raw = await redisCommand(['GET', 'zoro:auth']);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.env.VERCEL) return null;
   try {
     ensureDataDir();
     if (!fs.existsSync(AUTH_FILE)) return null;
@@ -342,13 +413,56 @@ function readClaimedAuth() {
   }
 }
 
+async function claimAuthRecord(salt, hash) {
+  const redis = getRedisConfig();
+  if (redis) {
+    const res = await redisCommand(['SETNX', 'zoro:auth', JSON.stringify({ salt, hash })]);
+    return res === 1;
+  }
+  if (process.env.VERCEL) {
+    throw new Error('Persistent storage not configured on Vercel.');
+  }
+  ensureDataDir();
+  try {
+    fs.writeFileSync(AUTH_FILE, JSON.stringify({ salt, hash }, null, 2), { flag: 'wx', encoding: 'utf-8' });
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') return false;
+    throw err;
+  }
+}
+
+async function getSessionSecret() {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const redis = getRedisConfig();
+  if (redis) {
+    try {
+      const existingSecret = await redisCommand(['GET', 'zoro:session_secret']);
+      if (typeof existingSecret === 'string' && existingSecret.length >= 32) {
+        return existingSecret;
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      await redisCommand(['SETNX', 'zoro:session_secret', generated]);
+      const finalSecret = await redisCommand(['GET', 'zoro:session_secret']);
+      if (typeof finalSecret === 'string' && finalSecret.length >= 32) {
+        return finalSecret;
+      }
+    } catch {}
+  }
+  return MEMORY_SESSION_SECRET;
+}
+
 function getEnvPin() {
   const pin = process.env.ADMIN_PIN;
   return typeof pin === 'string' && pin.trim().length > 0 ? pin.trim() : null;
 }
 
-function isPinConfigured() {
-  return Boolean(getEnvPin() || readClaimedAuth());
+async function isPinConfigured() {
+  if (getEnvPin()) return true;
+  const claimed = await readClaimedAuth();
+  return Boolean(claimed);
 }
 
 function hashPin(pin, saltHex) {
@@ -362,36 +476,38 @@ function safeEqualHex(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function verifyPin(inputPin) {
+async function verifyPin(inputPin) {
   const envPin = getEnvPin();
   if (envPin) {
     const a = crypto.createHash('sha256').update(inputPin).digest();
     const b = crypto.createHash('sha256').update(envPin).digest();
     return crypto.timingSafeEqual(a, b);
   }
-  const claimed = readClaimedAuth();
+  const claimed = await readClaimedAuth();
   if (!claimed) return false;
   const computed = hashPin(inputPin, claimed.salt);
   return safeEqualHex(computed, claimed.hash);
 }
 
-function issueToken() {
+async function issueToken() {
+  const secret = await getSessionSecret();
   const payload = {
     role: 'editor',
     exp: Date.now() + TOKEN_TTL_MS,
     nonce: crypto.randomBytes(8).toString('hex')
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
-function verifyToken(token) {
+async function verifyToken(token) {
   if (typeof token !== 'string') return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [encoded, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const secret = await getSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -423,13 +539,13 @@ function checkRateLimit(req, res, next) {
   next();
 }
 
-function requireEditorAuth(req, res, next) {
+async function requireEditorAuth(req, res, next) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Editor PIN verification required.' });
   }
   const token = authHeader.slice(7).trim();
-  if (!verifyToken(token)) {
+  if (!(await verifyToken(token))) {
     return res.status(401).json({ error: 'Session expired or invalid. Please re-enter PIN.' });
   }
   next();
@@ -526,55 +642,73 @@ export function createApp({ serveStatic = true } = {}) {
     });
   }
 
-  app.get('/api/tiles', (req, res) => {
-    res.json({ tiles: readTiles() });
+  app.get('/api/tiles', async (req, res) => {
+    const tiles = await readTiles();
+    res.json({ tiles });
   });
 
-  app.get('/api/auth/status', (req, res) => {
-    res.json({ configured: isPinConfigured() });
+  app.get('/api/auth/status', async (req, res) => {
+    res.json({
+      configured: await isPinConfigured(),
+      persistentStorage: hasPersistentStorage()
+    });
   });
 
-  app.post('/api/auth/claim', checkRateLimit, (req, res) => {
-    if (isPinConfigured()) {
+  app.post('/api/auth/claim', checkRateLimit, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so your PIN and tiles save for everyone.'
+      });
+    }
+    if (await isPinConfigured()) {
       return res.status(403).json({ error: 'PIN is already configured.' });
     }
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     if (!/^[0-9A-Za-z]{4,32}$/.test(pin)) {
       return res.status(400).json({ error: 'PIN must be 4-32 alphanumeric characters.' });
     }
-    ensureDataDir();
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = hashPin(pin, salt);
     try {
-      fs.writeFileSync(AUTH_FILE, JSON.stringify({ salt, hash }, null, 2), { flag: 'wx', encoding: 'utf-8' });
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
+      const created = await claimAuthRecord(salt, hash);
+      if (!created) {
         return res.status(403).json({ error: 'PIN is already configured.' });
       }
+    } catch {
       return res.status(500).json({ error: 'Failed to save PIN.' });
     }
     attemptBuckets.delete(req.ip || 'global');
-    res.json({ token: issueToken() });
+    res.json({ token: await issueToken() });
   });
 
-  app.post('/api/auth/verify', checkRateLimit, (req, res) => {
-    if (!isPinConfigured()) {
+  app.post('/api/auth/verify', checkRateLimit, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so edits save for everyone.'
+      });
+    }
+    if (!(await isPinConfigured())) {
       return res.status(400).json({ error: 'PIN not set yet.', needsSetup: true });
     }
     const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-    if (!pin || !verifyPin(pin)) {
+    if (!pin || !(await verifyPin(pin))) {
       return res.status(401).json({ error: 'Incorrect PIN.' });
     }
     attemptBuckets.delete(req.ip || 'global');
-    res.json({ token: issueToken() });
+    res.json({ token: await issueToken() });
   });
 
-  app.post('/api/tiles', requireEditorAuth, (req, res) => {
+  app.post('/api/tiles', requireEditorAuth, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so edits save for everyone.'
+      });
+    }
     const validated = validateTilePayload(req.body, false);
     if (validated.error) {
       return res.status(400).json({ error: validated.error });
     }
-    const tiles = readTiles();
+    const tiles = await readTiles();
     const newTile = {
       id: `tile-${crypto.randomUUID().slice(0, 8)}`,
       name: validated.data.name,
@@ -590,13 +724,18 @@ export function createApp({ serveStatic = true } = {}) {
       creatorTag: validated.data.creatorTag
     };
     tiles.unshift(newTile);
-    writeTiles(tiles);
+    await writeTiles(tiles);
     res.status(201).json({ tile: newTile, tiles });
   });
 
-  app.put('/api/tiles/:id', requireEditorAuth, (req, res) => {
+  app.put('/api/tiles/:id', requireEditorAuth, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so edits save for everyone.'
+      });
+    }
     const id = String(req.params.id || '');
-    const tiles = readTiles();
+    const tiles = await readTiles();
     const idx = tiles.findIndex((t) => t.id === id);
     if (idx === -1) {
       return res.status(404).json({ error: 'Tile not found.' });
@@ -618,18 +757,23 @@ export function createApp({ serveStatic = true } = {}) {
       creatorTag: validated.data.creatorTag
     };
     tiles[idx] = updatedTile;
-    writeTiles(tiles);
+    await writeTiles(tiles);
     res.json({ tile: updatedTile, tiles });
   });
 
-  app.delete('/api/tiles/:id', requireEditorAuth, (req, res) => {
+  app.delete('/api/tiles/:id', requireEditorAuth, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so edits save for everyone.'
+      });
+    }
     const id = String(req.params.id || '');
-    const tiles = readTiles();
+    const tiles = await readTiles();
     const filtered = tiles.filter((t) => t.id !== id);
     if (filtered.length === tiles.length) {
       return res.status(404).json({ error: 'Tile not found.' });
     }
-    writeTiles(filtered);
+    await writeTiles(filtered);
     res.json({ tiles: filtered });
   });
 
