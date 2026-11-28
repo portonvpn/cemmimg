@@ -728,6 +728,34 @@ export function createApp({ serveStatic = true } = {}) {
     res.status(201).json({ tile: newTile, tiles });
   });
 
+  app.put('/api/tiles/reorder', requireEditorAuth, async (req, res) => {
+    if (!hasPersistentStorage()) {
+      return res.status(503).json({
+        error: 'Add Upstash Redis in Vercel -> Storage so edits save for everyone.'
+      });
+    }
+    const orderedIds = req.body?.orderedIds;
+    if (!Array.isArray(orderedIds)) {
+      return res.status(400).json({ error: 'orderedIds must be an array.' });
+    }
+    const tiles = await readTiles();
+    if (orderedIds.length !== tiles.length) {
+      return res.status(400).json({ error: 'orderedIds must include every tile exactly once.' });
+    }
+    const tileMap = new Map(tiles.map((t) => [t.id, t]));
+    const seen = new Set();
+    const reordered = [];
+    for (const rawId of orderedIds) {
+      if (typeof rawId !== 'string' || seen.has(rawId) || !tileMap.has(rawId)) {
+        return res.status(400).json({ error: 'Invalid tile order list.' });
+      }
+      seen.add(rawId);
+      reordered.push(tileMap.get(rawId));
+    }
+    await writeTiles(reordered);
+    res.json({ tiles: reordered });
+  });
+
   app.put('/api/tiles/:id', requireEditorAuth, async (req, res) => {
     if (!hasPersistentStorage()) {
       return res.status(503).json({
