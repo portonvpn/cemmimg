@@ -1,0 +1,5 @@
+{
+  "version": 2,
+  "buildCommand": "mkdir -p public && cp -f index.html logo.png asaru.JPG aurora.mp3 public/",
+  "outputDirectory": "public"
+}
