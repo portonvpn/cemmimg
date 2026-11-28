@@ -1259,6 +1259,16 @@
             await openPinModal();
         }
 
+        async function readJsonSafe(res) {
+            const text = await res.text();
+            if (!text) return {};
+            try {
+                return JSON.parse(text);
+            } catch {
+                return { error: `Server error (HTTP ${res.status})` };
+            }
+        }
+
         async function openPinModal() {
             const overlay = document.getElementById('pin-overlay');
             const input = document.getElementById('pin-input');
@@ -1272,8 +1282,12 @@
 
             try {
                 const statusRes = await fetch('/api/auth/status');
-                const statusData = await statusRes.json();
-                pinConfigured = Boolean(statusData.configured);
+                const statusData = await readJsonSafe(statusRes);
+                if (statusRes.ok && typeof statusData.configured === 'boolean') {
+                    pinConfigured = statusData.configured;
+                } else {
+                    pinConfigured = true;
+                }
             } catch {
                 pinConfigured = true;
             }
@@ -1326,14 +1340,14 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ pin })
                 });
-                const data = await res.json();
+                const data = await readJsonSafe(res);
                 if (!res.ok) {
                     if (data.needsSetup) {
                         pinConfigured = false;
                         await openPinModal();
                         return;
                     }
-                    if (errorEl) errorEl.textContent = data.error || 'Invalid PIN.';
+                    if (errorEl) errorEl.textContent = data.error || `Request failed (HTTP ${res.status}).`;
                     if (input) {
                         input.style.borderColor = '#ff6b81';
                         setTimeout(() => { input.style.borderColor = 'rgba(185, 131, 255, 0.3)'; }, 500);
@@ -1487,7 +1501,7 @@
                     },
                     body: JSON.stringify(payload)
                 });
-                const data = await res.json();
+                const data = await readJsonSafe(res);
                 if (res.status === 401) {
                     editorToken = null;
                     closeTileEditor();
@@ -1524,7 +1538,7 @@
                         'Authorization': `Bearer ${editorToken}`
                     }
                 });
-                const data = await res.json();
+                const data = await readJsonSafe(res);
                 if (res.status === 401) {
                     editorToken = null;
                     closeTileEditor();

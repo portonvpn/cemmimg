@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "node server.js",
-    "build": "node --check app.js && node --check server.js && node --check api/[...path].js",
+    "build": "node --check app.js && node --check server.js && node --check api/index.js",
     "start": "node server.js",
-    "lint": "node --check app.js && node --check server.js && node --check api/[...path].js"
+    "lint": "node --check app.js && node --check server.js && node --check api/index.js"
   },
   "dependencies": {
     "express": "^4.21.2"
